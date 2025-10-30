@@ -20,6 +20,10 @@ namespace Ecommerce.Models
         public string UserName { get; set; } = string.Empty;
         [Required]
         public string Password { get; set; } = string.Empty;
+        public string? RefreshToken { get; set; }
+        public DateTime? RefreshTokenExpiryTime { get; set; }
+        public int RoleId { get; set; }
+        public Role? Role { get; set; }
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     }
 }

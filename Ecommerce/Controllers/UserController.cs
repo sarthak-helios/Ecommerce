@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
+using Ecommerce.Helpers;
 
 namespace Ecommerce.Controllers
 {
@@ -18,16 +19,16 @@ namespace Ecommerce.Controllers
     public class UserController : ControllerBase
     {
         private readonly ApplicationDbContext _context;
-        private readonly IConfiguration _config;
+        private readonly TokenHelper _tokenHelper;
 
-        public UserController(ApplicationDbContext context, IConfiguration config)
+        public UserController(ApplicationDbContext context, TokenHelper tokenHelper)
         {
             _context = context;
-            _config = config;
+            _tokenHelper = tokenHelper;
         }
 
         [HttpGet]
-        [Authorize]
+        [Authorize(Roles = "Admin")]
         public async Task<IActionResult> GetAll([FromQuery] int result = 5, int page = 1)
         {
             if (result <= 0 || page <= 0)
@@ -72,8 +73,14 @@ namespace Ecommerce.Controllers
                 if (passMatch)
                 {
                     var authResponse = user.ToAuthResponseDto();
-                    var token = IssueToken(user);
-                    return Ok(new { msg = "User logged in Successfully.", user = authResponse, token });
+                    var accessToken = _tokenHelper.IssueToken(user);
+                    var refreshToken = _tokenHelper.GenerateRefreshToken();
+
+                    user.RefreshToken = refreshToken;
+                    user.RefreshTokenExpiryTime = DateTime.Now.AddDays(7);
+                    await _context.SaveChangesAsync();
+
+                    return Ok(new { msg = "User logged in Successfully.", user = authResponse, accessToken, refreshToken });
                 }
                 else
                 {
@@ -91,11 +98,17 @@ namespace Ecommerce.Controllers
             try
             {
                 var userModel = data.ToCreateUserDto();
+                var customerRole = await _context.Roles.FirstOrDefaultAsync(r => r.Name == "Customer");
+                if (customerRole == null)
+                {
+                    return BadRequest(new { msg = "Customer role not found." });
+                }
+                userModel.RoleId = customerRole.Id;
                 var user = await _context.Users.AddAsync(userModel);
                 await _context.SaveChangesAsync();
-                var token = IssueToken(user.Entity);
+                var token = _tokenHelper.IssueToken(user.Entity);
                 var authResponse = user.Entity.ToAuthResponseDto();
-                return Ok(new { user = authResponse, msg = "Account created successfully." });
+                return Ok(new { user = authResponse, msg = "Account created successfully.", token });
             }
             catch (Exception ex)
             {
@@ -103,32 +116,25 @@ namespace Ecommerce.Controllers
             }
         }
 
-        private string IssueToken(User user)
+        [HttpPost("refresh")]
+        public async Task<IActionResult> RefreshToken([FromBody] RefreshTokenRequest request)
         {
-            var jwtKey = _config["Jwt:Secret"];
-            if (string.IsNullOrEmpty(jwtKey))
+            var principal = _tokenHelper.GetPrincipalFromExpiredToken(request.AccessToken);
+            var username = principal.Identity.Name;
+            var user = await _context.Users.FirstOrDefaultAsync(u => u.UserName == username);
+
+            if (user is null || user.RefreshToken != request.RefreshToken || user.RefreshTokenExpiryTime <= DateTime.Now)
             {
-                throw new InvalidOperationException("JWT Key is not configured.");
+                return BadRequest("Invalid client request");
             }
 
-            var securityKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey));
-            var credentials = new SigningCredentials(securityKey, SecurityAlgorithms.HmacSha256);
+            var newAccessToken = _tokenHelper.IssueToken(user);
+            var newRefreshToken = _tokenHelper.GenerateRefreshToken();
 
-            var claims = new List<Claim>
-            {
-                new Claim("Myapp_User_Id", user.Id.ToString()),
-                new Claim(ClaimTypes.NameIdentifier, user.UserName),
-                new Claim(ClaimTypes.Email, user.Email),
-                new Claim(JwtRegisteredClaimNames.Sub, user.Id.ToString())
-            };
+            user.RefreshToken = newRefreshToken;
+            await _context.SaveChangesAsync();
 
-            var token = new JwtSecurityToken(
-                issuer: _config["Jwt:Issuer"],
-                audience: _config["Jwt:Audience"],
-                claims,
-                expires: DateTime.Now.AddDays(1),
-                signingCredentials: credentials);
-            return new JwtSecurityTokenHandler().WriteToken(token);
+            return Ok(new { accessToken = newAccessToken, refreshToken = newRefreshToken });
         }
     }
 }
